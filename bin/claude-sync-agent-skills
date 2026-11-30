@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Sync canonical user skills (~/.agents/skills) into Claude Code (~/.claude/skills)
+# via symlinks.
+#
+# Safety guarantees:
+# - Preserves Claude Code's reserved "synced" directory untouched.
+# - Preserves non-managed real directories and symlinks pointing outside the
+#   canonical source root.
+# - Migrates or prunes legacy directories carrying a ".synced-from-codex" marker.
+# - Prunes only symlinks whose target resolves directly into the canonical source root
+#   when that skill is no longer present there.
+set -Eeuo pipefail
+shopt -s nullglob
+
+readonly legacy_marker=".synced-from-codex"
+
+src="${AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
+dst="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
+dry_run=false
+
+usage() {
+  printf 'Usage: %s [-n|--dry-run] [--source DIR] [--dest DIR]\n' "${0##*/}" >&2
+}
+
+while (($# > 0)); do
+  case "$1" in
+    -n|--dry-run)
+      dry_run=true
+      shift
+      ;;
+    --source)
+      (($# >= 2)) || { usage; exit 64; }
+      src="$2"
+      shift 2
+      ;;
+    --dest)
+      (($# >= 2)) || { usage; exit 64; }
+      dst="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      exit 64
+      ;;
+  esac
+done
+
+[[ -d "$src" ]] || { printf '%s: source missing: %s\n' "${0##*/}" "$src" >&2; exit 64; }
+command -v realpath >/dev/null || { printf '%s: realpath is required\n' "${0##*/}" >&2; exit 64; }
+command -v readlink >/dev/null || { printf '%s: readlink is required\n' "${0##*/}" >&2; exit 64; }
+
+src_abs="$(realpath -- "$src")"
+dst_abs="$(realpath -m -- "$dst")"
+
+if [[ "$src_abs" == "/" || "$dst_abs" == "/" ]]; then
+  printf '%s: refusing to operate on /\n' "${0##*/}" >&2
+  exit 64
+fi
+if [[ "$src_abs" == "$dst_abs" ]]; then
+  printf '%s: source and destination are identical: %s\n' "${0##*/}" "$src_abs" >&2
+  exit 64
+fi
+
+run() {
+  if $dry_run; then
+    printf '+ %s\n' "$*"
+  else
+    "$@"
+  fi
+}
+
+resolve_symlink_intended() {
+  local link="$1"
+  local raw
+  raw="$(readlink -- "$link")"
+  if [[ "$raw" == /* ]]; then
+    realpath -m -- "$raw"
+  else
+    realpath -m -- "$dst_abs/$raw"
+  fi
+}
+
+is_valid_skill() {
+  local dir="$1"
+  [[ -d "$dir" && -s "$dir/SKILL.md" ]]
+}
+
+if ! [[ -d "$dst" ]]; then
+  run install -d -m 0755 -- "$dst"
+fi
+
+linked=0
+migrated=0
+unchanged=0
+skipped=0
+pruned=0
+
+for skill in "$src_abs"/*; do
+  name="${skill##*/}"
+  if [[ "$name" == "synced" ]]; then
+    printf 'skip   %s (reserved directory name in %s)\n' "$name" "$dst"
+    skipped=$((skipped + 1))
+    continue
+  fi
+  is_valid_skill "$skill" || continue
+
+  target="$dst/$name"
+  expected="$src_abs/$name"
+
+  if [[ -L "$target" ]]; then
+    intended="$(resolve_symlink_intended "$target")"
+    if [[ "$intended" == "$expected" ]]; then
+      unchanged=$((unchanged + 1))
+      continue
+    fi
+    skill_real="$(realpath -- "$skill")"
+    target_real="$(realpath -- "$target" 2>/dev/null || true)"
+    if [[ -n "$target_real" && "$target_real" == "$skill_real" ]]; then
+      unchanged=$((unchanged + 1))
+      continue
+    fi
+    raw="$(readlink -- "$target")"
+    printf 'skip   %s (symlink in %s points elsewhere: %s)\n' "$name" "$dst" "$raw"
+    skipped=$((skipped + 1))
+    continue
+  elif [[ -d "$target" ]]; then
+    if [[ -f "$target/$legacy_marker" && -n "$name" && "$name" != "." && "$name" != ".." ]]; then
+      run rm -rf -- "$target"
+      run ln -s -- "$expected" "$target"
+      printf 'migrated %s (replaced legacy %s copy with symlink)\n' "$name" "$legacy_marker"
+      migrated=$((migrated + 1))
+      continue
+    fi
+    printf 'skip   %s (exists in %s and is not managed by this sync)\n' "$name" "$dst"
+    skipped=$((skipped + 1))
+    continue
+  elif [[ -e "$target" ]]; then
+    printf 'skip   %s (non-directory exists in %s)\n' "$name" "$dst"
+    skipped=$((skipped + 1))
+    continue
+  fi
+
+  run ln -s -- "$expected" "$target"
+  printf 'linked %s\n' "$name"
+  linked=$((linked + 1))
+done
+
+if [[ -d "$dst" ]]; then
+  for target in "$dst"/*; do
+    name="${target##*/}"
+    [[ "$name" == "synced" ]] && continue
+    [[ -n "$name" && "$name" != "." && "$name" != ".." ]] || continue
+
+    expected="$src_abs/$name"
+
+    if [[ -L "$target" ]]; then
+      intended="$(resolve_symlink_intended "$target")"
+      [[ "$intended" == "$expected" ]] || continue
+      is_valid_skill "$expected" && continue
+      run rm -- "$target"
+      printf 'pruned %s (no longer in %s)\n' "$name" "$src_abs"
+      pruned=$((pruned + 1))
+    elif [[ -d "$target" && -f "$target/$legacy_marker" ]]; then
+      is_valid_skill "$expected" && continue
+      run rm -rf -- "$target"
+      printf 'pruned %s (legacy %s copy no longer in %s)\n' "$name" "$legacy_marker" "$src_abs"
+      pruned=$((pruned + 1))
+    fi
+  done
+fi
+
+printf 'done: linked=%d migrated=%d unchanged=%d skipped=%d pruned=%d%s\n' \
+  "$linked" "$migrated" "$unchanged" "$skipped" "$pruned" \
+  "$($dry_run && printf ' (dry run)' || true)"

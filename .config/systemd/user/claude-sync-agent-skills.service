@@ -1,0 +1,12 @@
+[Unit]
+Description=Sync canonical user skills into Claude Code
+ConditionPathIsDirectory=%h/.agents/skills
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/claude-sync-agent-skills
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
