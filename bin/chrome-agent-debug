@@ -1,63 +1,249 @@
 #!/usr/bin/env bash
-# Opt-in remote debugging of your everyday Chrome profile, for agents using
-# chrome-devtools-mcp --autoConnect. Chrome 136+ ignores --remote-debugging-port
-# on the default profile, so this drives Chrome's own chrome://inspect toggle,
-# which binds to localhost and asks you to Allow each new connection.
+# Opt-in remote debugging of your everyday Brave or Chrome profile, for agents
+# using chrome-devtools-mcp --autoConnect. Chromium 136+ ignores
+# --remote-debugging-port on the default profile, so this drives the browser's
+# own inspect/#remote-debugging toggle, which binds to localhost and asks you
+# to Allow each new connection.
 set -euo pipefail
 
-profile="${CHROME_AGENT_PROFILE:-$HOME/.config/google-chrome}"
-chrome="${CHROME_AGENT_BIN:-google-chrome-stable}"
-toggle_url="chrome://inspect/#remote-debugging"
+brave_default_profile="$HOME/.config/BraveSoftware/Brave-Browser"
+chrome_default_profile="$HOME/.config/google-chrome"
+
+usage() {
+  cat <<EOF
+usage: $(basename "$0") [on|off|status]
+
+Environment overrides:
+  CHROME_AGENT_BROWSER   brave|chrome|auto (default: auto)
+  CHROME_AGENT_BIN       browser executable to launch
+  CHROME_AGENT_PROFILE   browser profile directory containing DevToolsActivePort
+EOF
+}
+
+brave_running() {
+  pgrep -f -- '(/opt/brave-bin/brave|/opt/brave\.com/brave/brave|/usr/lib/brave-browser/brave)( |$)' >/dev/null
+}
+
+chrome_running() {
+  pgrep -f -- '/opt/google/chrome/chrome( |$)' >/dev/null
+}
+
+find_brave_bin() {
+  local candidate
+  for candidate in brave brave-browser; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if [[ -x /opt/brave-bin/brave ]]; then
+    printf '%s\n' "/opt/brave-bin/brave"
+    return 0
+  fi
+  return 1
+}
+
+find_chrome_bin() {
+  local candidate
+  for candidate in google-chrome-stable google-chrome; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  if [[ -x /opt/google/chrome/chrome ]]; then
+    printf '%s\n' "/opt/google/chrome/chrome"
+    return 0
+  fi
+  return 1
+}
+
+detect_browser() {
+  if [[ -n "${CHROME_AGENT_BROWSER:-}" ]]; then
+    case "${CHROME_AGENT_BROWSER,,}" in
+      brave|brave-browser)
+        printf '%s\n' brave
+        return 0
+        ;;
+      chrome|google-chrome|google-chrome-stable)
+        printf '%s\n' chrome
+        return 0
+        ;;
+      auto) ;;
+      *)
+        echo "unsupported CHROME_AGENT_BROWSER: $CHROME_AGENT_BROWSER (expected brave, chrome, or auto)" >&2
+        return 2
+        ;;
+    esac
+  fi
+
+  if [[ -n "${CHROME_AGENT_BIN:-}" ]]; then
+    case "${CHROME_AGENT_BIN##*/}" in
+      brave|brave-browser|brave-browser-stable)
+        printf '%s\n' brave
+        return 0
+        ;;
+      chrome|google-chrome|google-chrome-stable)
+        printf '%s\n' chrome
+        return 0
+        ;;
+    esac
+  fi
+
+  if command -v omarchy-cmd-default-browser >/dev/null 2>&1; then
+    local default_browser
+    default_browser="$(omarchy-cmd-default-browser 2>/dev/null || true)"
+    case "${default_browser,,}" in
+      *brave*)
+        printf '%s\n' brave
+        return 0
+        ;;
+      *chrome*)
+        printf '%s\n' chrome
+        return 0
+        ;;
+    esac
+  fi
+
+  local brave_up=0 chrome_up=0
+  if brave_running; then brave_up=1; fi
+  if chrome_running; then chrome_up=1; fi
+  if (( brave_up && !chrome_up )); then
+    printf '%s\n' brave
+    return 0
+  elif (( chrome_up && !brave_up )); then
+    printf '%s\n' chrome
+    return 0
+  elif (( brave_up && chrome_up )); then
+    if [[ -s "$brave_default_profile/DevToolsActivePort" && ! -s "$chrome_default_profile/DevToolsActivePort" ]]; then
+      printf '%s\n' brave
+      return 0
+    elif [[ -s "$chrome_default_profile/DevToolsActivePort" && ! -s "$brave_default_profile/DevToolsActivePort" ]]; then
+      printf '%s\n' chrome
+      return 0
+    fi
+    printf '%s\n' chrome
+    return 0
+  fi
+
+  local brave_profile_present=0 chrome_profile_present=0
+  if [[ -d "$brave_default_profile" ]]; then brave_profile_present=1; fi
+  if [[ -d "$chrome_default_profile" ]]; then chrome_profile_present=1; fi
+  if (( brave_profile_present && !chrome_profile_present )); then
+    printf '%s\n' brave
+    return 0
+  elif (( chrome_profile_present && !brave_profile_present )); then
+    printf '%s\n' chrome
+    return 0
+  fi
+
+  local brave_bin_present=0 chrome_bin_present=0
+  if find_brave_bin >/dev/null 2>&1; then brave_bin_present=1; fi
+  if find_chrome_bin >/dev/null 2>&1; then chrome_bin_present=1; fi
+  if (( brave_bin_present && !chrome_bin_present )); then
+    printf '%s\n' brave
+    return 0
+  fi
+
+  printf '%s\n' chrome
+}
+
+if (( $# > 1 )); then
+  usage >&2
+  exit 2
+fi
+
+cmd="${1:-status}"
+case "$cmd" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  on|off|status) ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+browser="$(detect_browser)"
+
+case "$browser" in
+  brave)
+    browser_name="Brave"
+    default_profile="$brave_default_profile"
+    default_bin="$(find_brave_bin || printf '%s\n' brave)"
+    toggle_url="brave://inspect/#remote-debugging"
+    ;;
+  chrome)
+    browser_name="Chrome"
+    default_profile="$chrome_default_profile"
+    default_bin="$(find_chrome_bin || printf '%s\n' google-chrome-stable)"
+    toggle_url="chrome://inspect/#remote-debugging"
+    ;;
+esac
+
+profile="${CHROME_AGENT_PROFILE:-$default_profile}"
+browser_bin="${CHROME_AGENT_BIN:-$default_bin}"
 port_file="$profile/DevToolsActivePort"
 
-running() { pgrep -f -- '/opt/google/chrome/chrome( |$)' >/dev/null; }
+running() {
+  case "$browser" in
+    brave) brave_running ;;
+    chrome) chrome_running ;;
+  esac
+}
 
 open_toggle() {
-  if running; then
-    "$chrome" "$toggle_url" >/dev/null 2>&1 &
-  else
-    setsid -f "$chrome" "$toggle_url" >/dev/null 2>&1
+  if ! command -v "$browser_bin" >/dev/null 2>&1; then
+    echo "$browser_name binary not found: $browser_bin" >&2
+    return 1
   fi
-  echo "Opened $toggle_url in Chrome (paste it into the address bar if it did not appear)."
+  if running; then
+    "$browser_bin" "$toggle_url" >/dev/null 2>&1 &
+  else
+    setsid -f "$browser_bin" "$toggle_url" >/dev/null 2>&1
+  fi
+  echo "Opened $toggle_url in $browser_name (paste it into the address bar if it did not appear)."
 }
 
 status() {
   if ! running; then
-    echo "off: Chrome is not running."
+    echo "off: $browser_name is not running."
     return 0
   fi
   if [[ ! -s "$port_file" ]]; then
-    echo "off: Chrome is running without remote debugging."
+    echo "off: $browser_name is running without remote debugging."
     return 0
   fi
   local port
-  port="$(head -n1 "$port_file")"
+  port="$(head -n1 "$port_file" | tr -d '\r\n')"
+  if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    echo "off: invalid $port_file (expected port number on line 1)." >&2
+    return 1
+  fi
   local listeners
-  listeners="$(ss -Hltn "sport = :$port" | awk '{print $4}')"
+  listeners="$(ss -Hltn "sport = :$port" | awk 'NF >= 4 {print $4}')"
   if [[ -z "$listeners" ]]; then
     echo "off: stale $port_file (nothing listening on $port)."
     return 0
   fi
-  echo "ON: Chrome remote debugging is listening on: $listeners"
-  if grep -qvE '^(127\.0\.0\.1|\[::1\]):' <<<"$listeners"; then
+  echo "ON: $browser_name remote debugging is listening on: ${listeners//$'\n'/, }"
+  if grep -qvE '^(127\.0\.0\.1|\[::1\])(%lo)?:[0-9]+$' <<<"$listeners"; then
     echo "WARNING: the debugging port is reachable beyond localhost. Turn it off now." >&2
     return 1
   fi
   echo "Any local process can drive this browser and every site you are signed in to. Run '$(basename "$0") off' when done."
 }
 
-case "${1:-status}" in
+case "$cmd" in
   on)
     open_toggle
-    echo "Enable remote debugging on that page. Chrome asks you to Allow each agent connection; deny anything you did not start."
+    echo "Enable remote debugging on that page. $browser_name asks you to Allow each agent connection; deny anything you did not start."
     ;;
   off)
     open_toggle
-    echo "Disable remote debugging on that page, or quit Chrome completely. Check with: $(basename "$0") status"
+    echo "Disable remote debugging on that page, or quit $browser_name completely. Check with: $(basename "$0") status"
     ;;
   status) status ;;
-  *)
-    echo "usage: $(basename "$0") on|off|status" >&2
-    exit 2
-    ;;
 esac
