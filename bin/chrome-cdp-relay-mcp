@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Launch chrome-devtools-mcp connected to a running chrome-cdp-relay daemon when
+# available, falling back cleanly to --autoConnect against Brave's profile when
+# the relay is not running.
+set -euo pipefail
+
+mcp_pkg="${CHROME_CDP_RELAY_MCP_PACKAGE:-chrome-devtools-mcp@1.10.1}"
+npx_bin="${CHROME_CDP_RELAY_NPX:-npx}"
+fallback_user_data_dir="${CHROME_CDP_RELAY_FALLBACK_USER_DATA_DIR:-$HOME/.config/BraveSoftware/Brave-Browser}"
+
+common_args=(
+  --no-usage-statistics
+  --no-performance-crux
+  --redactNetworkHeaders
+)
+
+resolve_state_file() {
+  if [[ -n "${CHROME_CDP_RELAY_STATE_FILE:-}" ]]; then
+    printf '%s\n' "$CHROME_CDP_RELAY_STATE_FILE"
+    return 0
+  fi
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -r "${XDG_RUNTIME_DIR}/chrome-cdp-relay/state.json" ]]; then
+    printf '%s\n' "${XDG_RUNTIME_DIR}/chrome-cdp-relay/state.json"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -r "${HOME}/.cache/chrome-cdp-relay/state.json" ]]; then
+    printf '%s\n' "${HOME}/.cache/chrome-cdp-relay/state.json"
+    return 0
+  fi
+  return 1
+}
+
+read_state_fields() {
+  local file="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r '
+      if type != "object" then error("state must be a JSON object") else . end
+      | [
+          (.ws_url // ""),
+          (.http_url // ""),
+          (.token // ""),
+          (if has("token_required") then (.token_required | tostring) else "true" end)
+        ]
+      | join("\u001f")
+    ' "$file" 2>/dev/null
+    return $?
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" <<'PY' 2>/dev/null
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    sys.exit(1)
+
+ws_url = data.get("ws_url") or ""
+http_url = data.get("http_url") or ""
+token = data.get("token") or ""
+token_req = data.get("token_required", True)
+if not all(isinstance(v, str) for v in (ws_url, http_url, token)) or not isinstance(token_req, bool):
+    sys.exit(1)
+
+sys.stdout.write("\x1f".join([ws_url, http_url, token, "true" if token_req else "false"]))
+PY
+    return $?
+  fi
+
+  return 1
+}
+
+status_response_is_ok() {
+  local body="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -e 'type == "object" and .ok == true' >/dev/null 2>&1 <<<"$body"
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and d.get("ok") is True else 1)' >/dev/null 2>&1 <<<"$body"
+    return $?
+  fi
+  return 1
+}
+
+probe_relay_status() {
+  local http_url="$1"
+  local token="$2"
+  local status_url="${http_url}/cdp-relay/status"
+  local body
+
+  if ! command -v curl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if [[ -n "$token" ]]; then
+    body="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -fsS --max-time 2 -K - "$status_url" 2>/dev/null)" || return 1
+  else
+    body="$(curl -fsS --max-time 2 "$status_url" 2>/dev/null)" || return 1
+  fi
+
+  status_response_is_ok "$body"
+}
+
+try_resolve_live_endpoint() {
+  local state_file
+  state_file="$(resolve_state_file)" || return 1
+  [[ -r "$state_file" ]] || return 1
+
+  local raw
+  raw="$(read_state_fields "$state_file")" || return 1
+
+  local ws_url http_url token token_required
+  IFS=$'\x1f' read -r ws_url http_url token token_required <<<"$raw"
+
+  # Strictly require loopback URLs before contacting or connecting to the relay.
+  if [[ ! "$ws_url" =~ ^ws://127\.0\.0\.1:[1-9][0-9]{0,4}/ ]]; then
+    return 1
+  fi
+
+  if [[ -z "$http_url" ]]; then
+    local port
+    port="${ws_url#ws://127.0.0.1:}"
+    port="${port%%/*}"
+    http_url="http://127.0.0.1:${port}"
+  fi
+  if [[ ! "$http_url" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ]]; then
+    return 1
+  fi
+
+  if [[ "$token_required" == "true" && -z "$token" ]]; then
+    return 1
+  fi
+  if [[ -n "$token" && ! "$token" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+    return 1
+  fi
+
+  probe_relay_status "$http_url" "$token" || return 1
+
+  if [[ -n "$token" ]]; then
+    if [[ "$ws_url" == *\?* ]]; then
+      printf '%s&token=%s\n' "$ws_url" "$token"
+    else
+      printf '%s?token=%s\n' "$ws_url" "$token"
+    fi
+  else
+    printf '%s\n' "$ws_url"
+  fi
+}
+
+if ws_endpoint="$(try_resolve_live_endpoint)"; then
+  exec "$npx_bin" -y "$mcp_pkg" \
+    --wsEndpoint "$ws_endpoint" \
+    "${common_args[@]}" \
+    "$@"
+fi
+
+exec "$npx_bin" -y "$mcp_pkg" \
+  --autoConnect \
+  --userDataDir "$fallback_user_data_dir" \
+  "${common_args[@]}" \
+  "$@"

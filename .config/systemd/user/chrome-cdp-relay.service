@@ -1,0 +1,19 @@
+[Unit]
+Description=Shared Chrome/Brave DevTools Protocol (CDP) multiplexer relay
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Optional per-host flags, e.g. CHROME_CDP_RELAY_ARGS="--no-focus --port 9333"
+EnvironmentFile=-%h/.config/chrome-cdp-relay.env
+ExecStart=%h/.local/bin/chrome-cdp-relay $CHROME_CDP_RELAY_ARGS
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=graphical-session.target
