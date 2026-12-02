@@ -1,0 +1,23 @@
+[Unit]
+Description=Shared Chrome/Brave DevTools Protocol multiplexer (cdp-mux)
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Uses 127.0.0.1:9333 by default, coexisting safely alongside browser remote
+# debugging (9222) and local MCP HTTP proxies (e.g. 9223).
+Environment=CHROME_CDP_MUX_PORT=9333
+# Optional per-host overrides, e.g.:
+#   CHROME_CDP_MUX_PORT=9333
+#   CHROME_CDP_MUX_ARGS=--exclude-url https://bank.example.com
+EnvironmentFile=-%h/.config/chrome-cdp-mux.env
+ExecStart=%h/.cargo/bin/cdp-mux --foreground --port ${CHROME_CDP_MUX_PORT} --no-focus $CHROME_CDP_MUX_ARGS
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
