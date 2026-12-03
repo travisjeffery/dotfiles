@@ -14,6 +14,26 @@ stow -v -t ~ .
 mise install
 ```
 
+## Remote MCP servers through mcp-mux
+
+Remote MCP servers that use OAuth go through [mcp-mux](https://github.com/travisjeffery/mcp-mux), one local daemon that holds a single grant per server. Agents (pi, Codex, Claude Code, Muse, Antigravity) then stop running their own OAuth flows and racing each other on refresh-token rotation.
+
+``` sh
+cargo install --git https://github.com/travisjeffery/mcp-mux     # ~/.cargo/bin/mcp-mux
+install -m 0600 ~/.config/mcp-mux/config.example.toml ~/.config/mcp-mux/config.toml
+$EDITOR ~/.config/mcp-mux/config.toml                             # one [upstreams.<name>] per server
+systemctl --user daemon-reload
+systemctl --user enable --now mcp-mux.service
+mcp-mux login <name>                                               # once per OAuth server, in the browser
+mcp-mux status
+mcp-mux-route --dry-run
+mcp-mux-route                                                      # clients -> http://127.0.0.1:9444/<name>/mcp
+```
+
+`mcp-mux-route` rewrites the client entries whose URL is one of the configured upstreams in `~/.pi/agent/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.config/muse/settings.json`, `~/.claude.json` and `~/.codex/config.toml`. Each gets the local URL and the local bearer token (`mcp-mux token`) as a static `Authorization` header. It skips upstreams that still need a login, leaves stdio servers and servers with their own token alone, writes `0600` files after a `0600` backup, and never prints tokens or URLs. Run it again after adding an upstream, and restart running clients to pick up the change. `mcp-mux-route --revert` points the clients back at the servers.
+
+The real `config.toml` stays out of git; only the example is tracked.
+
 ## Agent browser access
 
 Agents get two browsers:

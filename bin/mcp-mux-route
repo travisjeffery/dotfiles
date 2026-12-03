@@ -1,0 +1,671 @@
+#!/usr/bin/env python3
+"""Point MCP client configs at the local mcp-mux proxy, or back at the servers.
+
+mcp-mux (https://github.com/travisjeffery/mcp-mux) holds one OAuth grant per
+remote MCP server and serves each on http://127.0.0.1:<port>/<name>/mcp. This
+rewrites every client entry whose URL is one of the upstreams in
+~/.config/mcp-mux/config.toml to that local URL, with the static local bearer
+token as its Authorization header, so the client stops running its own OAuth.
+
+- Matches entries by URL, not by name; stdio servers and servers mcp-mux does
+  not front are left alone.
+- Skips upstreams the running mcp-mux reports as needing a login (pass
+  --no-status-check to skip the check).
+- Leaves an entry that already sends its own Authorization header alone.
+- JSON clients (`mcpServers`, plus Claude Code's per-project `mcpServers`) and
+  Codex's config.toml (`[mcp_servers.<name>]` url + http_headers).
+- Writes atomically with mode 0600 after a 0600 timestamped backup, and only
+  when something changed. --revert restores the upstream URLs.
+- Never prints tokens, header values or URLs.
+"""
+
+import argparse
+import copy
+import datetime
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_PORT = 9444
+DEFAULT_CLIENTS = (
+    "~/.pi/agent/mcp.json",
+    "~/.gemini/config/mcp_config.json",
+    "~/.config/muse/settings.json",
+    "~/.claude.json",
+    "~/.codex/config.toml",
+)
+ROUTABLE_STATES = {"ready", "expired", "static"}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class RouteError(Exception):
+    pass
+
+
+def home_path(path):
+    home = os.path.expanduser("~")
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home) :]
+    return path
+
+
+def xdg_dir(var, *fallback):
+    value = os.environ.get(var, "").strip()
+    if value and os.path.isabs(value):
+        return value
+    return os.path.join(os.path.expanduser("~"), *fallback)
+
+
+def default_config_path():
+    return os.path.join(xdg_dir("XDG_CONFIG_HOME", ".config"), "mcp-mux", "config.toml")
+
+
+def load_mux_config(path):
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        raise RouteError(f"mcp-mux config not found: {home_path(path)}") from None
+    except tomllib.TOMLDecodeError as exc:
+        raise RouteError(f"mcp-mux config is not valid TOML: {exc}") from None
+    upstreams = cfg.get("upstreams")
+    if not isinstance(upstreams, dict) or not upstreams:
+        raise RouteError(f"no [upstreams.<name>] tables in {home_path(path)}")
+    out = {}
+    for name, up in upstreams.items():
+        if not NAME_RE.match(name):
+            raise RouteError(f"invalid upstream name {name!r}")
+        if not isinstance(up, dict) or not isinstance(up.get("url"), str):
+            raise RouteError(f"upstream {name!r} has no url")
+        out[name] = up["url"]
+    return cfg, out
+
+
+def resolve_token_file(cfg, override):
+    if override:
+        return os.path.expanduser(override)
+    configured = cfg.get("token_file")
+    if isinstance(configured, str) and configured.strip():
+        return os.path.expanduser(configured)
+    return os.path.join(
+        xdg_dir("XDG_STATE_HOME", ".local", "state"), "mcp-mux", "token"
+    )
+
+
+def read_token(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+    except FileNotFoundError:
+        raise RouteError(
+            f"token file not found: {home_path(path)} (start mcp-mux or run `mcp-mux token` once)"
+        ) from None
+    if not token or any(c.isspace() for c in token):
+        raise RouteError(f"token file {home_path(path)} is empty or malformed")
+    if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+        print(
+            f"mcp-mux-route: warning: {home_path(path)} is readable by other users",
+            file=sys.stderr,
+        )
+    return token
+
+
+def fetch_states(port, token, timeout=5):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/mcp-mux/status",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        raise RouteError(
+            f"mcp-mux status on port {port} returned HTTP {exc.code}"
+        ) from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise RouteError(
+            f"mcp-mux is not answering on 127.0.0.1:{port} "
+            "(start it, or pass --no-status-check)"
+        ) from None
+    states = {}
+    for name, info in (body.get("upstreams") or {}).items():
+        if isinstance(info, dict):
+            states[name] = str(info.get("state", "unknown"))
+    return states
+
+
+def normalize_url(url):
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return None
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return None
+    port = p.port
+    default = {"http": 80, "https": 443}[p.scheme]
+    netloc = p.hostname.lower()
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
+    if port and port != default:
+        netloc += f":{port}"
+    path = p.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((p.scheme, netloc, path, p.query, ""))
+
+
+def local_url(port, name):
+    return f"http://127.0.0.1:{port}/{name}/mcp"
+
+
+def local_upstream_name(url, port):
+    """Return <name> when url is http://<loopback>:<port>/<name>/mcp, else None."""
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+        if (
+            p.scheme != "http"
+            or (p.hostname or "").lower() not in LOOPBACK_HOSTS
+            or p.port != port
+        ):
+            return None
+    except ValueError:
+        return None
+    m = re.fullmatch(r"/([A-Za-z0-9._-]+)/mcp/?", p.path)
+    return m.group(1) if m else None
+
+
+class Router:
+    def __init__(self, upstreams, port, token=None, revert=False):
+        self.upstreams = upstreams
+        self.port = port
+        self.token = token
+        self.revert = revert
+        self.by_url = {}
+        for name in sorted(upstreams):
+            key = normalize_url(upstreams[name])
+            if key and key not in self.by_url:
+                self.by_url[key] = name
+
+    def classify(self, url):
+        """Return (upstream_name, is_local) for a client URL, or (None, False)."""
+        if not isinstance(url, str):
+            return None, False
+        name = local_upstream_name(url, self.port)
+        if name is not None:
+            return (name, True) if name in self.upstreams else (None, False)
+        return self.by_url.get(normalize_url(url)), False
+
+    def auth_value(self):
+        return f"Bearer {self.token}"
+
+
+def _auth_keys(headers):
+    return [k for k in headers if isinstance(k, str) and k.lower() == "authorization"]
+
+
+def route_json_entry(router, entry):
+    """Return (new_entry_or_None, upstream, action) for one JSON client entry."""
+    if not isinstance(entry, dict) or entry.get("command"):
+        return None, None, None
+    url_key = "serverUrl" if "serverUrl" in entry else "url"
+    name, is_local = router.classify(entry.get(url_key))
+    if name is None:
+        return None, None, None
+    headers = entry.get("headers")
+    if headers is not None and not isinstance(headers, dict):
+        return None, name, "skipped (headers is not an object)"
+    headers = dict(headers or {})
+    auth_keys = _auth_keys(headers)
+
+    new = dict(entry)
+    if router.revert:
+        if not is_local:
+            return None, name, None
+        new[url_key] = router.upstreams[name]
+        for k in auth_keys:
+            del headers[k]
+        if headers:
+            new["headers"] = headers
+        else:
+            new.pop("headers", None)
+        return new, name, "reverted"
+
+    if not is_local and auth_keys:
+        return None, name, "skipped (sends its own Authorization header)"
+    for k in auth_keys:
+        del headers[k]
+    headers["Authorization"] = router.auth_value()
+    new[url_key] = local_url(router.port, name)
+    new["headers"] = headers
+    if new == entry:
+        return None, name, "unchanged"
+    return new, name, "updated" if is_local else "routed"
+
+
+def json_server_maps(data):
+    """Yield (label_prefix, mcpServers dict) pairs: top level and Claude Code projects."""
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        yield "", servers
+    projects = data.get("projects")
+    if isinstance(projects, dict):
+        for proj in sorted(projects):
+            pdata = projects[proj]
+            if isinstance(pdata, dict) and isinstance(pdata.get("mcpServers"), dict):
+                yield f"{home_path(proj)}:", pdata["mcpServers"]
+
+
+def json_indent(raw):
+    m = re.search(r"\n([ \t]+)\S", raw)
+    if not m:
+        return 2
+    ws = m.group(1)
+    return "\t" if ws.startswith("\t") else len(ws)
+
+
+def route_json(router, raw, upstream_filter):
+    data = json.loads(raw.lstrip("\ufeff"))
+    if not isinstance(data, dict):
+        raise RouteError("top level is not a JSON object")
+    actions = []
+    changed = False
+    for prefix, servers in json_server_maps(data):
+        for key in list(servers):
+            new, name, action = route_json_entry(router, servers[key])
+            if action is None or name not in upstream_filter:
+                continue
+            actions.append((f"{prefix}{key}", action))
+            if new is not None:
+                servers[key] = new
+                changed = True
+    if not changed:
+        return None, actions
+    rendered = json.dumps(data, indent=json_indent(raw), ensure_ascii=False)
+    if raw.endswith("\n"):
+        rendered += "\n"
+    return rendered, actions
+
+
+TOML_HEADER_RE = re.compile(r"^\s*\[\[?[^\[\]]*\]\]?\s*(?:#.*)?$")
+SERVER_TABLE_RE = re.compile(
+    r"""^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(?:\#.*)?$"""
+)
+
+
+def toml_str(value):
+    out = ['"']
+    for ch in value:
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def toml_inline_table(mapping):
+    # Header names are always quoted keys: valid for any name, and what Codex writes.
+    if not mapping:
+        return "{}"
+    return (
+        "{ "
+        + ", ".join(f"{toml_str(k)} = {toml_str(v)}" for k, v in mapping.items())
+        + " }"
+    )
+
+
+def _table_bodies(lines):
+    """Map server name -> (header_index, end_index) for [mcp_servers.<name>] tables."""
+    tables = {}
+    current = None
+    for i, line in enumerate(lines):
+        if TOML_HEADER_RE.match(line):
+            if current is not None:
+                tables[current[0]] = (current[1], i)
+                current = None
+            m = SERVER_TABLE_RE.match(line)
+            if m:
+                current = (m.group(1) or m.group(2) or m.group(3), i)
+    if current is not None:
+        tables[current[0]] = (current[1], len(lines))
+    return tables
+
+
+def _find_key_line(lines, start, end, key):
+    pat = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    for i in range(start + 1, end):
+        if pat.match(lines[i]):
+            return i
+    return None
+
+
+def route_toml(router, raw, upstream_filter):
+    try:
+        original = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        raise RouteError(f"not valid TOML: {exc}") from None
+    servers = original.get("mcp_servers")
+    if not isinstance(servers, dict):
+        return None, []
+
+    lines = raw.splitlines(keepends=True)
+    expected = copy.deepcopy(original)
+    actions = []
+    edits = {}  # line index -> replacement line (None deletes it)
+    inserts = {}  # line index -> line to add after it
+    tables = _table_bodies(lines)
+
+    for key in sorted(servers):
+        entry = servers[key]
+        if not isinstance(entry, dict) or entry.get("command"):
+            continue
+        name, is_local = router.classify(entry.get("url"))
+        if name is None or name not in upstream_filter:
+            continue
+        label = key
+        if key not in tables:
+            actions.append((label, "skipped (not a plain [mcp_servers.<name>] table)"))
+            continue
+        start, end = tables[key]
+        url_line = _find_key_line(lines, start, end, "url")
+        hdr_line = _find_key_line(lines, start, end, "http_headers")
+        headers = entry.get("http_headers")
+        if url_line is None or (headers is not None and hdr_line is None):
+            actions.append(
+                (label, "skipped (url or http_headers not inline in its table)")
+            )
+            continue
+        if headers is not None and not isinstance(headers, dict):
+            actions.append((label, "skipped (http_headers is not a table)"))
+            continue
+        headers = dict(headers or {})
+        auth_keys = _auth_keys(headers)
+        target = expected["mcp_servers"][key]
+
+        if router.revert:
+            if not is_local:
+                continue
+            new_url = router.upstreams[name]
+            for k in auth_keys:
+                del headers[k]
+            action = "reverted"
+        else:
+            if not is_local and (auth_keys or entry.get("bearer_token_env_var")):
+                actions.append((label, "skipped (sends its own Authorization header)"))
+                continue
+            for k in auth_keys:
+                del headers[k]
+            headers["Authorization"] = router.auth_value()
+            new_url = local_url(router.port, name)
+            action = "updated" if is_local else "routed"
+
+        target["url"] = new_url
+        if headers:
+            target["http_headers"] = headers
+        else:
+            target.pop("http_headers", None)
+        if target == entry:
+            actions.append((label, "unchanged"))
+            continue
+
+        indent = re.match(r"^[ \t]*", lines[url_line]).group(0)
+        eol = "\r\n" if lines[url_line].endswith("\r\n") else "\n"
+        edits[url_line] = f"{indent}url = {toml_str(new_url)}{eol}"
+        if hdr_line is not None:
+            edits[hdr_line] = (
+                f"{indent}http_headers = {toml_inline_table(headers)}{eol}"
+                if headers
+                else None
+            )
+        elif headers:
+            inserts[url_line] = (
+                f"{indent}http_headers = {toml_inline_table(headers)}{eol}"
+            )
+        actions.append((label, action))
+
+    if not edits:
+        return None, actions
+
+    out = []
+    for i, line in enumerate(lines):
+        if i in edits:
+            if edits[i] is not None:
+                out.append(edits[i])
+        else:
+            out.append(line)
+        if i in inserts:
+            out.append(inserts[i])
+    rendered = "".join(out)
+    try:
+        reparsed = tomllib.loads(rendered)
+    except tomllib.TOMLDecodeError as exc:
+        raise RouteError(
+            f"refusing to write: rewritten TOML does not parse ({exc})"
+        ) from None
+    if reparsed != expected:
+        raise RouteError(
+            "refusing to write: rewritten TOML differs from the intended change"
+        )
+    return rendered, actions
+
+
+def write_secure_atomic(path, content):
+    resolved = os.path.realpath(path)
+    parent = os.path.dirname(resolved)
+    fd, tmp = tempfile.mkstemp(prefix=".mcp-mux-route.", suffix=".tmp", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, resolved)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def create_backup(path, raw):
+    resolved = os.path.realpath(path)
+    ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup = f"{resolved}.bak-mcp-mux-{ts}"
+    n = 1
+    while os.path.exists(backup):
+        backup = f"{resolved}.bak-mcp-mux-{ts}-{n}"
+        n += 1
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    return backup
+
+
+def process_client(router, path, upstream_filter, dry_run=False, backup=True):
+    """Rewrite one client config. Returns (state, actions, backup_path)."""
+    if not os.path.exists(path):
+        return "missing", [], None
+    kind = "toml" if path.endswith(".toml") else "json"
+    for _attempt in range(3):
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+        try:
+            if kind == "toml":
+                rendered, actions = route_toml(router, raw, upstream_filter)
+            else:
+                rendered, actions = route_json(router, raw, upstream_filter)
+        except json.JSONDecodeError as exc:
+            raise RouteError(
+                f"{home_path(path)} is not valid JSON (line {exc.lineno})"
+            ) from None
+        except RouteError as exc:
+            raise RouteError(f"{home_path(path)}: {exc}") from None
+        if rendered is None:
+            # An unchanged routed entry already holds the local token.
+            holds_token = not router.revert and any(
+                a == "unchanged" for _, a in actions
+            )
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            if mode != 0o600 and not dry_run and holds_token:
+                os.chmod(os.path.realpath(path), 0o600)
+                return "unchanged (permissions tightened to 0600)", actions, None
+            return "unchanged", actions, None
+        if dry_run:
+            return "would-update", actions, None
+        # Another program (e.g. a running client) may have rewritten the file
+        # since it was read; start over rather than clobber its change.
+        with open(path, "r", encoding="utf-8") as f:
+            if f.read() != raw:
+                continue
+        backup_path = create_backup(path, raw) if backup else None
+        write_secure_atomic(path, rendered)
+        return "updated", actions, backup_path
+    raise RouteError(
+        f"{home_path(path)} kept changing while being rewritten; try again"
+    )
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        description="Point MCP client configs at the local mcp-mux proxy (or back with --revert)."
+    )
+    p.add_argument(
+        "--config",
+        default=None,
+        help="mcp-mux config (default: ~/.config/mcp-mux/config.toml)",
+    )
+    p.add_argument(
+        "--token-file",
+        default=None,
+        help="local bearer token file (default: as mcp-mux)",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="mcp-mux port (default: config port or 9444)",
+    )
+    p.add_argument(
+        "--client",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="client config to rewrite (repeatable; default: known clients that exist)",
+    )
+    p.add_argument(
+        "--upstream",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="only route these upstreams (repeatable; default: all in the config)",
+    )
+    p.add_argument(
+        "--revert",
+        action="store_true",
+        help="point routed entries back at the upstream URLs",
+    )
+    p.add_argument(
+        "--no-status-check",
+        action="store_true",
+        help="route upstreams even if mcp-mux is not running or reports needs_login",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="show what would change without writing"
+    )
+    p.add_argument(
+        "--no-backup",
+        action="store_true",
+        help="do not keep a backup of rewritten files",
+    )
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        config_path = (
+            os.path.expanduser(args.config) if args.config else default_config_path()
+        )
+        cfg, upstreams = load_mux_config(config_path)
+        port = args.port or cfg.get("port") or DEFAULT_PORT
+        if not isinstance(port, int) or not 0 < port < 65536:
+            raise RouteError("invalid port")
+
+        selected = set(upstreams)
+        if args.upstream:
+            unknown = sorted(set(args.upstream) - set(upstreams))
+            if unknown:
+                raise RouteError(f"unknown upstream(s): {', '.join(unknown)}")
+            selected = set(args.upstream)
+
+        token = None
+        if not args.revert:
+            token = read_token(resolve_token_file(cfg, args.token_file))
+            if not args.no_status_check:
+                states = fetch_states(port, token)
+                for name in sorted(selected):
+                    state = states.get(name, "not loaded")
+                    if state not in ROUTABLE_STATES:
+                        print(
+                            f"mcp-mux-route: warning: not routing {name}: {state} "
+                            f"(run `mcp-mux login {name}`, or restart mcp-mux after editing its config)",
+                            file=sys.stderr,
+                        )
+                        selected.discard(name)
+
+        router = Router(upstreams, port, token=token, revert=args.revert)
+        clients = [os.path.expanduser(c) for c in args.client] or [
+            os.path.expanduser(c) for c in DEFAULT_CLIENTS
+        ]
+        explicit = bool(args.client)
+        failures = 0
+        for path in clients:
+            try:
+                state, actions, backup = process_client(
+                    router,
+                    path,
+                    selected,
+                    dry_run=args.dry_run,
+                    backup=not args.no_backup,
+                )
+            except (RouteError, OSError) as exc:
+                print(f"mcp-mux-route: error: {exc}", file=sys.stderr)
+                failures += 1
+                continue
+            if state == "missing":
+                if explicit:
+                    print(
+                        f"mcp-mux-route: error: {home_path(path)} does not exist",
+                        file=sys.stderr,
+                    )
+                    failures += 1
+                continue
+            summary = f"{home_path(path)}: {state}"
+            if backup:
+                summary += f"; backup={home_path(backup)}"
+            print(summary)
+            for label, action in actions:
+                print(f"  {action:10s} {label}")
+        return 1 if failures else 0
+    except RouteError as exc:
+        print(f"mcp-mux-route: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

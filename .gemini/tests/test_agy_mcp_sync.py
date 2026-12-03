@@ -173,6 +173,49 @@ class TestAgyMcpSync(unittest.TestCase):
         out2 = self.read_json(self.target)
         self.assertFalse(out2["mcpServers"]["synced-server"]["disabled"])
 
+    def test_local_proxy_entry_replaces_client_oauth_and_stays_redacted(self):
+        # A server routed through a localhost proxy (e.g. mcp-mux) carries a static
+        # local bearer token; any client-side OAuth settings must not survive.
+        token = "synthetic-local-proxy-token-4242"
+        local_url = "http://127.0.0.1:9444/notes/mcp"
+        self.write_json(self.target, {
+            "mcpServers": {
+                "notes": {
+                    "serverUrl": "https://notes.example.com/mcp",
+                    "authProviderType": "oauth",
+                    "oauth": {"clientId": "synthetic-client"},
+                    "disabled": False,
+                },
+            },
+        }, mode=0o644)
+        self.write_json(self.source, {
+            "mcpServers": {
+                "notes": {
+                    "url": local_url,
+                    "headers": {"Authorization": f"Bearer {token}"},
+                },
+            }
+        })
+
+        r = run_sync("--source", self.source, "--target", self.target)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("updated    notes (http, headers=1)", r.stdout)
+        combined = r.stdout + "\n" + r.stderr
+        self.assertNotIn(token, combined)
+        self.assertNotIn("http://", combined)
+        self.assertNotIn("https://", combined)
+
+        self.assertEqual(self.read_json(self.target)["mcpServers"]["notes"], {
+            "serverUrl": local_url,
+            "headers": {"Authorization": f"Bearer {token}"},
+            "disabled": False,
+        })
+        self.assertEqual(stat.S_IMODE(os.stat(self.target).st_mode), 0o600)
+        backups = [f for f in os.listdir(os.path.dirname(self.target)) if f.startswith("mcp_config.json.bak-")]
+        self.assertEqual(len(backups), 1)
+        backup_file = os.path.join(os.path.dirname(self.target), backups[0])
+        self.assertEqual(stat.S_IMODE(os.stat(backup_file).st_mode), 0o600)
+
     def test_exclude_server_and_tool_filtering(self):
         self.write_json(self.source, {
             "mcpServers": {

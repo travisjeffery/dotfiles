@@ -1,0 +1,39 @@
+# Example mcp-mux configuration.
+#
+# The real file is ~/.config/mcp-mux/config.toml. Keep it out of git (it names
+# the servers you use) and private: mcp-mux refuses a config file other users
+# can write.
+#
+#   install -m 0600 ~/.config/mcp-mux/config.example.toml ~/.config/mcp-mux/config.toml
+#
+# Every upstream is served on http://127.0.0.1:<port>/<name>/mcp. After adding
+# one, restart the service and log in once:
+#
+#   systemctl --user restart mcp-mux.service
+#   mcp-mux login <name>
+#
+# Then point clients at the local URL with `mcp-mux-route` (see the README).
+
+# port = 9444
+# audit_log = "~/.local/state/mcp-mux/audit.jsonl"  # metadata only
+
+# OAuth (the default): discovery, dynamic client registration and PKCE happen
+# on `mcp-mux login <name>`; tokens are refreshed in one place for every client.
+[upstreams.example]
+url = "https://mcp.example.com/mcp"
+# scopes = ["read", "write"]   # default: what the server asks for
+# callback_port = 53682        # only for servers that need a fixed redirect URI
+# client_id = "..."            # pre-registered client (skips registration)
+# client_secret = { env = "EXAMPLE_CLIENT_SECRET" }
+
+# A server that takes a static token. Read it from a file or the environment
+# (the service loads ~/.config/mcp-mux/mcp-mux.env) rather than inlining it.
+# [upstreams.static]
+# url = "https://static.example.com/mcp"
+# auth = "headers"
+# headers = { Authorization = { file = "~/.config/mcp-mux/static.token", prefix = "Bearer " } }
+
+# A server without authentication.
+# [upstreams.open]
+# url = "https://open.example.com/mcp"
+# auth = "none"

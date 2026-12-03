@@ -85,3 +85,11 @@ work.sh
 # runtime state (sockets, logs, live session/plugin state, rotating backups).
 .config/herdr/*
 !.config/herdr/config.toml
+
+# mcp-mux: track the example only. The real config.toml names the servers you
+# use and must stay private (stow folds a missing ~/.config/mcp-mux into this
+# checkout).
+.config/mcp-mux/*
+!.config/mcp-mux/config.example.toml
+
+__pycache__/
