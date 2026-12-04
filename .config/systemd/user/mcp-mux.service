@@ -1,0 +1,55 @@
+[Unit]
+Description=Localhost OAuth proxy for remote MCP servers (mcp-mux)
+Documentation=https://github.com/travisjeffery/mcp-mux
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Serves every upstream in ~/.config/mcp-mux/config.toml (mode 0600, never
+# committed; see config.example.toml next to it) on
+# http://127.0.0.1:9444/<name>/mcp. Log in once per OAuth upstream with
+# `mcp-mux login <name>` while this runs; it reloads the stored grant.
+#
+# Optional per-host flags, e.g. a metadata-only audit log (it must live in the
+# state directory, the only writable part of $HOME here):
+#   MCP_MUX_ARGS=--log %h/.local/state/mcp-mux/audit.jsonl
+Environment=MCP_MUX_ARGS=
+EnvironmentFile=-%h/.config/mcp-mux/mcp-mux.env
+ExecStart=%h/.cargo/bin/mcp-mux start --foreground $MCP_MUX_ARGS
+Restart=on-failure
+RestartSec=5
+# mcp-mux waits up to 35s on shutdown for an in-flight token refresh to persist
+# a rotated refresh token; do not SIGKILL it sooner.
+TimeoutStopSec=45
+
+# Credentials, the local bearer token and the refresh locks live in
+# $XDG_STATE_HOME/mcp-mux (~/.local/state/mcp-mux); the pid/port file lives in
+# $XDG_RUNTIME_DIR/mcp-mux. Everything else is read-only.
+StateDirectory=mcp-mux
+StateDirectoryMode=0700
+RuntimeDirectory=mcp-mux
+RuntimeDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target
