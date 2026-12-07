@@ -1,0 +1,17 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# Ensure cargo's bin dir precedes inactive mise shims when invoked from a
+# desktop shell that didn't source ~/.zshenv.
+cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+if [[ -d "$cargo_bin" ]]; then
+  PATH="$cargo_bin:$PATH"
+fi
+
+command -v rustup >/dev/null 2>&1 || exit 0
+
+# Keep rustup itself and the stable toolchain (plus installed components and
+# targets) up to date without touching pinned per-repo toolchains.
+rustup self update || echo "Warning: rustup self update failed; continuing" >&2
+rustup update --no-self-update stable

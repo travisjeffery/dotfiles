@@ -1,6 +1,8 @@
 [tools]
 "aqua:dolthub/dolt" = "latest"
 aws-cli = { version = "2.36.28", symlink_bins = "true" }
+cargo-nextest = "latest"
+"cargo:worker-build" = "latest"
 claude-code = "2.1.280"
 codex = "0.153.2"
 crane = "0.21.3"
