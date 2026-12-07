@@ -7,8 +7,11 @@ rewrites every client entry whose URL is one of the upstreams in
 ~/.config/mcp-mux/config.toml to that local URL, with the static local bearer
 token as its Authorization header, so the client stops running its own OAuth.
 
-- Matches entries by URL, not by name; stdio servers and servers mcp-mux does
-  not front are left alone.
+- Matches HTTP entries by URL, not by name; servers mcp-mux does not front are
+  left alone.
+- Leaves stdio entries alone by default; pass --route-stdio to also migrate
+  named stdio entries whose key matches a configured upstream (removing
+  command/args/env/cwd so raw credentials leave client configs).
 - Skips upstreams the running mcp-mux reports as needing a login (pass
   --no-status-check to skip the check).
 - Leaves an entry that already sends its own Authorization header alone.
@@ -181,11 +184,12 @@ def local_upstream_name(url, port):
 
 
 class Router:
-    def __init__(self, upstreams, port, token=None, revert=False):
+    def __init__(self, upstreams, port, token=None, revert=False, route_stdio=False):
         self.upstreams = upstreams
         self.port = port
         self.token = token
         self.revert = revert
+        self.route_stdio = route_stdio and not revert
         self.by_url = {}
         for name in sorted(upstreams):
             key = normalize_url(upstreams[name])
@@ -209,10 +213,54 @@ def _auth_keys(headers):
     return [k for k in headers if isinstance(k, str) and k.lower() == "authorization"]
 
 
-def route_json_entry(router, entry):
+STDIO_JSON_KEYS = ("command", "args", "env", "cwd")
+STDIO_TOML_KEYS = ("command", "args", "env", "env_vars", "cwd")
+
+
+def detect_json_style(data, path=None):
+    """Infer (url_key, http_type) for migrating stdio entries in a JSON client."""
+    base = os.path.basename(path) if path else ""
+    has_server_url = False
+    http_types = []
+    for _, servers in json_server_maps(data):
+        for entry in servers.values():
+            if not isinstance(entry, dict):
+                continue
+            if "serverUrl" in entry:
+                has_server_url = True
+            if not entry.get("command") and ("url" in entry or "serverUrl" in entry):
+                http_types.append(entry.get("type"))
+    url_key = "serverUrl" if (has_server_url or base == "mcp_config.json") else "url"
+    if (http_types and all(t == "http" for t in http_types)) or base == ".claude.json":
+        http_type = "http"
+    else:
+        http_type = None
+    return url_key, http_type
+
+
+def route_json_entry(router, entry, key=None, url_key_default="url", http_type=None):
     """Return (new_entry_or_None, upstream, action) for one JSON client entry."""
-    if not isinstance(entry, dict) or entry.get("command"):
+    if not isinstance(entry, dict):
         return None, None, None
+    if entry.get("command"):
+        if not router.route_stdio or key not in router.upstreams:
+            return None, None, None
+        headers = entry.get("headers")
+        if headers is not None and not isinstance(headers, dict):
+            return None, key, "skipped (headers is not an object)"
+        headers = dict(headers or {})
+        for k in _auth_keys(headers):
+            del headers[k]
+        headers["Authorization"] = router.auth_value()
+        new = {k: v for k, v in entry.items() if k not in STDIO_JSON_KEYS}
+        if http_type is not None:
+            new["type"] = http_type
+        elif new.get("type") == "stdio":
+            new.pop("type", None)
+        new[url_key_default] = local_url(router.port, key)
+        new["headers"] = headers
+        return new, key, "routed"
+
     url_key = "serverUrl" if "serverUrl" in entry else "url"
     name, is_local = router.classify(entry.get(url_key))
     if name is None:
@@ -269,15 +317,22 @@ def json_indent(raw):
     return "\t" if ws.startswith("\t") else len(ws)
 
 
-def route_json(router, raw, upstream_filter):
+def route_json(router, raw, upstream_filter, path=None):
     data = json.loads(raw.lstrip("\ufeff"))
     if not isinstance(data, dict):
         raise RouteError("top level is not a JSON object")
+    url_key_default, http_type = detect_json_style(data, path=path)
     actions = []
     changed = False
     for prefix, servers in json_server_maps(data):
         for key in list(servers):
-            new, name, action = route_json_entry(router, servers[key])
+            new, name, action = route_json_entry(
+                router,
+                servers[key],
+                key=key,
+                url_key_default=url_key_default,
+                http_type=http_type,
+            )
             if action is None or name not in upstream_filter:
                 continue
             actions.append((f"{prefix}{key}", action))
@@ -295,6 +350,9 @@ def route_json(router, raw, upstream_filter):
 TOML_HEADER_RE = re.compile(r"^\s*\[\[?[^\[\]]*\]\]?\s*(?:#.*)?$")
 SERVER_TABLE_RE = re.compile(
     r"""^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(?:\#.*)?$"""
+)
+SERVER_SUBTABLE_RE = re.compile(
+    r"""^\s*\[\s*mcp_servers\s*\.\s*(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\.\s*(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(?:\#.*)?$"""
 )
 
 
@@ -329,18 +387,33 @@ def toml_inline_table(mapping):
 def _table_bodies(lines):
     """Map server name -> (header_index, end_index) for [mcp_servers.<name>] tables."""
     tables = {}
+    subtables = {}
     current = None
     for i, line in enumerate(lines):
         if TOML_HEADER_RE.match(line):
             if current is not None:
-                tables[current[0]] = (current[1], i)
+                kind, k, start = current
+                if kind == "table":
+                    tables[k] = (start, i)
+                else:
+                    subtables[k] = (start, i)
                 current = None
             m = SERVER_TABLE_RE.match(line)
             if m:
-                current = (m.group(1) or m.group(2) or m.group(3), i)
+                current = ("table", m.group(1) or m.group(2) or m.group(3), i)
+            else:
+                sm = SERVER_SUBTABLE_RE.match(line)
+                if sm:
+                    srv = sm.group(1) or sm.group(2) or sm.group(3)
+                    sub = sm.group(4) or sm.group(5) or sm.group(6)
+                    current = ("subtable", (srv, sub), i)
     if current is not None:
-        tables[current[0]] = (current[1], len(lines))
-    return tables
+        kind, k, start = current
+        if kind == "table":
+            tables[k] = (start, len(lines))
+        else:
+            subtables[k] = (start, len(lines))
+    return tables, subtables
 
 
 def _find_key_line(lines, start, end, key):
@@ -348,6 +421,61 @@ def _find_key_line(lines, start, end, key):
     for i in range(start + 1, end):
         if pat.match(lines[i]):
             return i
+    return None
+
+
+def _find_key_span(lines, start, end, key):
+    """Return (first_line, end_line_exclusive) for an inline TOML key assignment."""
+    first = _find_key_line(lines, start, end, key)
+    if first is None:
+        return None
+    depth = 0
+    in_str = None  # None, '"', "'", '"""', "'''"
+    for idx in range(first, end):
+        s = lines[idx]
+        j = s.find("=") + 1 if idx == first else 0
+        n = len(s)
+        while j < n:
+            if in_str is not None:
+                if in_str in ('"""', "'''"):
+                    if s.startswith(in_str, j):
+                        in_str = None
+                        j += 3
+                        continue
+                    if in_str == '"""' and s[j] == "\\":
+                        j += 2
+                        continue
+                    j += 1
+                    continue
+                if in_str == '"' and s[j] == "\\":
+                    j += 2
+                    continue
+                if s[j] == in_str:
+                    in_str = None
+                j += 1
+                continue
+            ch = s[j]
+            if ch == "#":
+                break
+            if s.startswith('"""', j):
+                in_str = '"""'
+                j += 3
+                continue
+            if s.startswith("'''", j):
+                in_str = "'''"
+                j += 3
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                j += 1
+                continue
+            if ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth = max(0, depth - 1)
+            j += 1
+        if in_str is None and depth == 0:
+            return (first, idx + 1)
     return None
 
 
@@ -365,12 +493,87 @@ def route_toml(router, raw, upstream_filter):
     actions = []
     edits = {}  # line index -> replacement line (None deletes it)
     inserts = {}  # line index -> line to add after it
-    tables = _table_bodies(lines)
+    tables, subtables = _table_bodies(lines)
 
     for key in sorted(servers):
         entry = servers[key]
-        if not isinstance(entry, dict) or entry.get("command"):
+        if not isinstance(entry, dict):
             continue
+        if entry.get("command"):
+            if (
+                not router.route_stdio
+                or key not in router.upstreams
+                or key not in upstream_filter
+            ):
+                continue
+            label = key
+            if key not in tables:
+                actions.append(
+                    (label, "skipped (not a plain [mcp_servers.<name>] table)")
+                )
+                continue
+            start, end = tables[key]
+            cmd_span = _find_key_span(lines, start, end, "command")
+            if cmd_span is None:
+                actions.append((label, "skipped (command not inline in its table)"))
+                continue
+            drop_spans = []
+            missing_field = False
+            for field in STDIO_TOML_KEYS[1:]:
+                if field not in entry:
+                    continue
+                span = _find_key_span(lines, start, end, field)
+                if span is not None:
+                    drop_spans.append(span)
+                elif field == "env" and (key, "env") in subtables:
+                    drop_spans.append(subtables[(key, "env")])
+                else:
+                    missing_field = True
+                    break
+            if missing_field:
+                actions.append((label, "skipped (stdio field not inline in its table)"))
+                continue
+            headers = entry.get("http_headers")
+            hdr_span = _find_key_span(lines, start, end, "http_headers")
+            if headers is not None and (
+                not isinstance(headers, dict) or hdr_span is None
+            ):
+                actions.append(
+                    (label, "skipped (http_headers not inline in its table)")
+                )
+                continue
+            headers = dict(headers or {})
+            for k in _auth_keys(headers):
+                del headers[k]
+            headers["Authorization"] = router.auth_value()
+            new_url = local_url(router.port, key)
+            target = expected["mcp_servers"][key]
+            for field in STDIO_TOML_KEYS:
+                target.pop(field, None)
+            target["url"] = new_url
+            target["http_headers"] = headers
+
+            indent = re.match(r"^[ \t]*", lines[cmd_span[0]]).group(0)
+            eol = "\r\n" if lines[cmd_span[0]].endswith("\r\n") else "\n"
+            edits[cmd_span[0]] = f"{indent}url = {toml_str(new_url)}{eol}"
+            for i in range(cmd_span[0] + 1, cmd_span[1]):
+                edits[i] = None
+            if hdr_span is not None:
+                edits[hdr_span[0]] = (
+                    f"{indent}http_headers = {toml_inline_table(headers)}{eol}"
+                )
+                for i in range(hdr_span[0] + 1, hdr_span[1]):
+                    edits[i] = None
+            else:
+                inserts[cmd_span[0]] = (
+                    f"{indent}http_headers = {toml_inline_table(headers)}{eol}"
+                )
+            for s_start, s_end in drop_spans:
+                for i in range(s_start, s_end):
+                    edits[i] = None
+            actions.append((label, "routed"))
+            continue
+
         name, is_local = router.classify(entry.get("url"))
         if name is None or name not in upstream_filter:
             continue
@@ -508,7 +711,7 @@ def process_client(router, path, upstream_filter, dry_run=False, backup=True):
             if kind == "toml":
                 rendered, actions = route_toml(router, raw, upstream_filter)
             else:
-                rendered, actions = route_json(router, raw, upstream_filter)
+                rendered, actions = route_json(router, raw, upstream_filter, path=path)
         except json.JSONDecodeError as exc:
             raise RouteError(
                 f"{home_path(path)} is not valid JSON (line {exc.lineno})"
@@ -575,6 +778,11 @@ def build_parser():
         help="only route these upstreams (repeatable; default: all in the config)",
     )
     p.add_argument(
+        "--route-stdio",
+        action="store_true",
+        help="also rewrite stdio entries whose server name matches a configured upstream",
+    )
+    p.add_argument(
         "--revert",
         action="store_true",
         help="point routed entries back at the upstream URLs",
@@ -628,7 +836,13 @@ def main(argv=None):
                         )
                         selected.discard(name)
 
-        router = Router(upstreams, port, token=token, revert=args.revert)
+        router = Router(
+            upstreams,
+            port,
+            token=token,
+            revert=args.revert,
+            route_stdio=args.route_stdio,
+        )
         clients = [os.path.expanduser(c) for c in args.client] or [
             os.path.expanduser(c) for c in DEFAULT_CLIENTS
         ]

@@ -473,5 +473,301 @@ class TestCodexToml(RouteTestCase):
             self.assertEqual(f.read(), text)
 
 
+class TestRouteStdio(RouteTestCase):
+    def write_local_config(self, port=9444):
+        with open(self.config, "w") as f:
+            f.write(
+                f"port = {port}\n\n"
+                f'[upstreams.alpha]\nurl = "{ALPHA_URL}"\n\n'
+                '[upstreams.localmem]\nurl = "http://127.0.0.1:8766/mcp"\n'
+                'auth = "headers"\n'
+                'headers = { "X-API-Key" = "synthetic" }\n\n'
+                '[upstreams.chat]\nurl = "http://127.0.0.1:9445/mcp"\n'
+                'auth = "headers"\n'
+                'headers = { Authorization = "Bearer synthetic" }\n\n'
+                '[upstreams.docs]\nurl = "https://docs.example.com/mcp"\n'
+                'auth = "none"\n'
+            )
+        os.chmod(self.config, 0o600)
+
+    def test_stdio_ignored_by_default_even_when_name_matches(self):
+        self.write_local_config()
+        client = self.write_json(
+            "mcp.json",
+            {
+                "mcpServers": {
+                    "localmem": {"command": "/usr/local/bin/localmem-stdio"},
+                    "chat": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "chat-mcp@1.0.0"],
+                        "env": {"CHAT_TOKEN": STATIC_SECRET},
+                    },
+                }
+            },
+        )
+        r = self.run_route("--client", client)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.splitlines()[0].endswith(": unchanged"), r.stdout)
+        servers = self.read_json(client)["mcpServers"]
+        self.assertEqual(
+            servers["localmem"]["command"], "/usr/local/bin/localmem-stdio"
+        )
+        self.assertEqual(servers["chat"]["env"]["CHAT_TOKEN"], STATIC_SECRET)
+
+    def test_route_stdio_json_styles_and_secret_removal(self):
+        self.write_local_config()
+        pi_client = self.write_json(
+            "mcp.json",
+            {
+                "mcpServers": {
+                    "alpha": {
+                        "url": "http://127.0.0.1:9444/alpha/mcp",
+                        "headers": {"Authorization": f"Bearer {TOKEN}"},
+                    },
+                    "localmem": {"command": "/usr/local/bin/localmem-stdio"},
+                    "chat": {
+                        "type": "stdio",
+                        "command": "npx",
+                        "args": ["-y", "chat-mcp@1.0.0", "--transport", "stdio"],
+                        "env": {"CHAT_TOKEN": STATIC_SECRET},
+                        "cwd": "/tmp",
+                    },
+                    "keep-stdio": {"command": "npx", "args": ["-y", "other"]},
+                }
+            },
+            mode=0o644,
+        )
+        agy_client = self.write_json(
+            "mcp_config.json",
+            {
+                "mcpServers": {
+                    "alpha": {
+                        "serverUrl": "http://127.0.0.1:9444/alpha/mcp",
+                        "headers": {"Authorization": f"Bearer {TOKEN}"},
+                        "disabled": False,
+                    },
+                    "chat": {
+                        "command": "npx",
+                        "args": ["-y", "chat-mcp@1.0.0"],
+                        "env": {"CHAT_TOKEN": STATIC_SECRET},
+                        "disabled": False,
+                        "disabledTools": ["chat_delete"],
+                    },
+                }
+            },
+        )
+        claude_client = self.write_json(
+            ".claude.json",
+            {
+                "mcpServers": {
+                    "alpha": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:9444/alpha/mcp",
+                        "headers": {"Authorization": f"Bearer {TOKEN}"},
+                    },
+                    "localmem": {
+                        "type": "stdio",
+                        "command": "/usr/local/bin/localmem-stdio",
+                        "args": [],
+                        "env": {},
+                    },
+                }
+            },
+        )
+
+        r = self.run_route(
+            "--route-stdio",
+            "--upstream",
+            "localmem",
+            "--upstream",
+            "chat",
+            "--client",
+            pi_client,
+            "--client",
+            agy_client,
+            "--client",
+            claude_client,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        pi_servers = self.read_json(pi_client)["mcpServers"]
+        self.assertEqual(
+            pi_servers["localmem"],
+            {
+                "url": "http://127.0.0.1:9444/localmem/mcp",
+                "headers": {"Authorization": f"Bearer {TOKEN}"},
+            },
+        )
+        self.assertEqual(
+            pi_servers["chat"],
+            {
+                "url": "http://127.0.0.1:9444/chat/mcp",
+                "headers": {"Authorization": f"Bearer {TOKEN}"},
+            },
+        )
+        self.assertEqual(
+            pi_servers["keep-stdio"], {"command": "npx", "args": ["-y", "other"]}
+        )
+        self.assertEqual(self.mode(pi_client), 0o600)
+        self.assertEqual(len(self.backups(pi_client)), 1)
+
+        agy_servers = self.read_json(agy_client)["mcpServers"]
+        self.assertEqual(
+            agy_servers["chat"],
+            {
+                "serverUrl": "http://127.0.0.1:9444/chat/mcp",
+                "headers": {"Authorization": f"Bearer {TOKEN}"},
+                "disabled": False,
+                "disabledTools": ["chat_delete"],
+            },
+        )
+
+        claude_servers = self.read_json(claude_client)["mcpServers"]
+        self.assertEqual(
+            claude_servers["localmem"],
+            {
+                "type": "http",
+                "url": "http://127.0.0.1:9444/localmem/mcp",
+                "headers": {"Authorization": f"Bearer {TOKEN}"},
+            },
+        )
+
+        # Idempotent on re-run.
+        r2 = self.run_route(
+            "--route-stdio",
+            "--upstream",
+            "localmem",
+            "--upstream",
+            "chat",
+            "--client",
+            pi_client,
+            "--client",
+            agy_client,
+            "--client",
+            claude_client,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        for line in r2.stdout.splitlines():
+            if line.endswith(": unchanged") or not line.startswith("  "):
+                self.assertTrue(line.endswith(": unchanged"), r2.stdout)
+
+    def test_route_stdio_respects_status_check(self):
+        with StatusServer({"localmem": "static", "chat": "needs_login"}) as srv:
+            self.write_local_config(srv.port)
+            client = self.write_json(
+                "mcp.json",
+                {
+                    "mcpServers": {
+                        "localmem": {"command": "/usr/local/bin/localmem-stdio"},
+                        "chat": {"command": "npx", "args": ["-y", "chat-mcp"]},
+                    }
+                },
+            )
+            r = self.run_route("--route-stdio", "--client", client, status=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not routing chat: needs_login", r.stderr)
+        servers = self.read_json(client)["mcpServers"]
+        self.assertEqual(
+            servers["localmem"]["url"], f"http://127.0.0.1:{srv.port}/localmem/mcp"
+        )
+        self.assertEqual(
+            servers["chat"], {"command": "npx", "args": ["-y", "chat-mcp"]}
+        )
+
+    def test_route_stdio_codex_toml_preserves_settings_and_strips_env_subtable(self):
+        self.write_local_config()
+        text = f"""model = "example"
+
+# keep this comment
+[mcp_servers.docs]
+url = "https://docs.example.com/mcp"
+
+[mcp_servers.localmem]
+command = "/usr/local/bin/localmem-stdio"
+disabled_tools = ["localmem_delete", "localmem_cleanup"]
+
+[mcp_servers.chat]
+command = "npx"
+args = [
+  "-y",
+  "chat-mcp@1.0.0",
+  "--transport",
+  "stdio",
+]
+env_vars = ["EXTRA_VAR"]
+startup_timeout_sec = 30.0
+
+[mcp_servers.chat.env]
+CHAT_TOKEN = "{STATIC_SECRET}"
+
+[mcp_servers.keep_stdio]
+command = "uvx"
+args = ["other-mcp"]
+"""
+        client = self.path("codex.toml")
+        with open(client, "w") as f:
+            f.write(text)
+        os.chmod(client, 0o600)
+
+        r = self.run_route("--route-stdio", "--client", client)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(client) as f:
+            after = f.read()
+        self.assertNotIn(STATIC_SECRET, after)
+        self.assertIn("# keep this comment\n", after)
+        data = tomllib.loads(after)
+        servers = data["mcp_servers"]
+        self.assertEqual(
+            servers["docs"],
+            {
+                "url": "http://127.0.0.1:9444/docs/mcp",
+                "http_headers": {"Authorization": f"Bearer {TOKEN}"},
+            },
+        )
+        self.assertEqual(
+            servers["localmem"],
+            {
+                "url": "http://127.0.0.1:9444/localmem/mcp",
+                "http_headers": {"Authorization": f"Bearer {TOKEN}"},
+                "disabled_tools": ["localmem_delete", "localmem_cleanup"],
+            },
+        )
+        self.assertEqual(
+            servers["chat"],
+            {
+                "url": "http://127.0.0.1:9444/chat/mcp",
+                "http_headers": {"Authorization": f"Bearer {TOKEN}"},
+                "startup_timeout_sec": 30.0,
+            },
+        )
+        self.assertEqual(
+            servers["keep_stdio"], {"command": "uvx", "args": ["other-mcp"]}
+        )
+
+        # Idempotent on second run.
+        r2 = self.run_route("--route-stdio", "--client", client)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertTrue(r2.stdout.splitlines()[0].endswith(": unchanged"), r2.stdout)
+
+    def test_revert_ignores_unmigrated_stdio(self):
+        self.write_local_config()
+        client = self.write_json(
+            "mcp.json",
+            {
+                "mcpServers": {
+                    "localmem": {"command": "/usr/local/bin/localmem-stdio"},
+                }
+            },
+        )
+        r = self.run_route("--route-stdio", "--revert", "--client", client)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.splitlines()[0].endswith(": unchanged"), r.stdout)
+        self.assertEqual(
+            self.read_json(client)["mcpServers"]["localmem"],
+            {"command": "/usr/local/bin/localmem-stdio"},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
