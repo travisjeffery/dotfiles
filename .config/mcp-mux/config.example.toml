@@ -33,7 +33,25 @@ url = "https://mcp.example.com/mcp"
 # auth = "headers"
 # headers = { Authorization = { file = "~/.config/mcp-mux/static.token", prefix = "Bearer " } }
 
-# A server without authentication.
-# [upstreams.open]
-# url = "https://open.example.com/mcp"
+# A server without authentication (e.g. a public Streamable HTTP docs server).
+# [upstreams.context7]
+# url = "https://mcp.context7.com/mcp"
+# auth = "none"
+
+# Shared local Streamable HTTP MCP services behind mcp-mux (instead of
+# spawning one stdio subprocess per agent session). Keep credentials in mode
+# 0600 files so client configs never hold raw service tokens.
+#
+# [upstreams.memory]
+# url = "http://127.0.0.1:8766/mcp"
+# auth = "headers"
+# headers = { "X-API-Key" = { file = "~/.config/mcp-memory/api-key" } }
+#
+# [upstreams.slack]
+# url = "http://127.0.0.1:9445/mcp"
+# auth = "headers"
+# headers = { Authorization = { file = "~/.config/slack-mcp-server/api-key", prefix = "Bearer " } }
+#
+# [upstreams.playwright]
+# url = "http://127.0.0.1:9446/mcp"
 # auth = "none"

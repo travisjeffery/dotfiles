@@ -92,4 +92,12 @@ work.sh
 .config/mcp-mux/*
 !.config/mcp-mux/config.example.toml
 
+# slack-mcp-server: track the example only. Real slack.env and api-key hold
+# workspace tokens and must stay private (stow folds a missing dir).
+.config/slack-mcp-server/*
+!.config/slack-mcp-server/slack.env.example
+
+# playwright-mcp: keep optional local env overrides out of git.
+.config/playwright-mcp/*
+
 __pycache__/

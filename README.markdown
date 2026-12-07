@@ -14,9 +14,9 @@ stow -v -t ~ .
 mise install
 ```
 
-## Remote MCP servers through mcp-mux
+## MCP servers through mcp-mux
 
-Remote MCP servers that use OAuth go through [mcp-mux](https://github.com/travisjeffery/mcp-mux), one local daemon that holds a single grant per server. Agents (pi, Codex, Claude Code, Muse, Antigravity) then stop running their own OAuth flows and racing each other on refresh-token rotation.
+Remote OAuth MCP servers and shared local Streamable HTTP MCP servers go through [mcp-mux](https://github.com/travisjeffery/mcp-mux), one local daemon on `http://127.0.0.1:9444/<name>/mcp`. Agents (pi, Codex, Claude Code, Muse, Antigravity) then stop racing each other on OAuth refresh-token rotation and stop spawning duplicate per-session stdio subprocesses.
 
 ``` sh
 cargo install --git https://github.com/travisjeffery/mcp-mux     # ~/.cargo/bin/mcp-mux
@@ -27,12 +27,15 @@ systemctl --user enable --now mcp-mux.service
 mcp-mux login <name>                                               # once per OAuth server, in the browser
 mcp-mux status
 mcp-mux-route --dry-run
-mcp-mux-route                                                      # clients -> http://127.0.0.1:9444/<name>/mcp
+mcp-mux-route                                                      # URL-matched clients -> http://127.0.0.1:9444/<name>/mcp
+mcp-mux-route --route-stdio --upstream memory --upstream slack     # migrate named stdio entries too
 ```
 
-`mcp-mux-route` rewrites the client entries whose URL is one of the configured upstreams in `~/.pi/agent/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.config/muse/settings.json`, `~/.claude.json` and `~/.codex/config.toml`. Each gets the local URL and the local bearer token (`mcp-mux token`) as a static `Authorization` header. It skips upstreams that still need a login, leaves stdio servers and servers with their own token alone, writes `0600` files after a `0600` backup, and never prints tokens or URLs. Run it again after adding an upstream, and restart running clients to pick up the change. `mcp-mux-route --revert` points the clients back at the servers.
+Optional shared local Streamable HTTP services are also provided as hardened user units (`slack-mcp-server.service` on `127.0.0.1:9445` using mode `0600` `~/.config/slack-mcp-server/slack.env` + `api-key`, and `playwright-mcp.service` on `127.0.0.1:9446` with `--shared-browser-context`) so one daemon and cache serve every agent behind `mcp-mux`.
 
-The real `config.toml` stays out of git; only the example is tracked.
+`mcp-mux-route` rewrites client entries whose URL matches a configured upstream in `~/.pi/agent/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.config/muse/settings.json`, `~/.claude.json` and `~/.codex/config.toml`. Pass `--route-stdio` (typically with `--upstream <name>`) to also migrate named stdio entries to `mcp-mux`, stripping `command`/`args`/`env`/`cwd` so raw credentials leave client configs. Each routed entry gets the local URL and the local bearer token (`mcp-mux token`) as a static `Authorization` header. It skips upstreams that still need a login, leaves unmatched stdio servers and servers with their own token alone, writes `0600` files after a `0600` backup, and never prints tokens or URLs. Run it again after adding an upstream, and restart running clients to pick up the change. `mcp-mux-route --revert` points routed entries back at the upstream URLs.
+
+The real `config.toml` and `slack.env` stay out of git; only the examples are tracked.
 
 ## Agent browser access
 

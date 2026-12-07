@@ -1,0 +1,54 @@
+[Unit]
+Description=Shared local Streamable HTTP Playwright MCP server (@playwright/mcp)
+Documentation=https://github.com/microsoft/playwright-mcp
+After=graphical-session.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+# Serves Streamable HTTP on http://127.0.0.1:9446/mcp with a single shared
+# browser context so mcp-mux can front one Playwright MCP instance for every
+# local client instead of spawning a per-session Node process and fighting over
+# the persistent profile lock.
+#
+# Optional per-host overrides live in ~/.config/playwright-mcp/playwright.env
+# (mode 0600, never committed), e.g.:
+#   PLAYWRIGHT_MCP_PORT=9446
+#   PLAYWRIGHT_MCP_BROWSER=chrome
+#   PLAYWRIGHT_MCP_ARGS=--headless
+Environment=PATH=%h/.local/share/mise/installs/node/latest/bin:%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=%h
+Environment=PLAYWRIGHT_MCP_HOST=127.0.0.1
+Environment=PLAYWRIGHT_MCP_PORT=9446
+Environment=PLAYWRIGHT_MCP_PACKAGE=@playwright/mcp@0.0.83
+Environment=PLAYWRIGHT_MCP_BROWSER=chrome
+Environment=PLAYWRIGHT_MCP_USER_DATA_DIR=%h/.local/share/muse/playwright-profile
+Environment=PLAYWRIGHT_MCP_OUTPUT_DIR=%h/.cache/muse/playwright-output
+Environment=PLAYWRIGHT_MCP_ARGS=
+EnvironmentFile=-%h/.config/playwright-mcp/playwright.env
+ExecStart=/usr/bin/env npx -y ${PLAYWRIGHT_MCP_PACKAGE} --host ${PLAYWRIGHT_MCP_HOST} --port ${PLAYWRIGHT_MCP_PORT} --allowed-hosts ${PLAYWRIGHT_MCP_HOST}:${PLAYWRIGHT_MCP_PORT},localhost:${PLAYWRIGHT_MCP_PORT} --browser ${PLAYWRIGHT_MCP_BROWSER} --user-data-dir ${PLAYWRIGHT_MCP_USER_DATA_DIR} --output-dir ${PLAYWRIGHT_MCP_OUTPUT_DIR} --shared-browser-context $PLAYWRIGHT_MCP_ARGS
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+MemoryHigh=1536M
+MemoryMax=2G
+MemorySwapMax=512M
+
+UMask=0077
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

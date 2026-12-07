@@ -1,0 +1,59 @@
+[Unit]
+Description=Shared local Streamable HTTP Slack MCP server (slack-mcp-server)
+Documentation=https://github.com/korotovsky/slack-mcp-server
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+# Serves Streamable HTTP on http://127.0.0.1:9445/mcp so mcp-mux can front a
+# single shared Slack MCP process and user/channel cache for every local client.
+#
+# Create ~/.config/slack-mcp-server/slack.env (mode 0600, never committed; see
+# slack.env.example next to it) with your workspace tokens and a random local
+# SLACK_MCP_API_KEY, then mirror that key in ~/.config/slack-mcp-server/api-key
+# (mode 0600) for mcp-mux's [upstreams.slack] headers config.
+Environment=PATH=%h/.local/share/mise/installs/node/latest/bin:%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=%h
+Environment=SLACK_MCP_HOST=127.0.0.1
+Environment=SLACK_MCP_PORT=9445
+Environment=SLACK_MCP_PACKAGE=slack-mcp-server@1.3.0
+Environment=SLACK_MCP_LOG_LEVEL=warn
+Environment=SLACK_MCP_ARGS=
+EnvironmentFile=%h/.config/slack-mcp-server/slack.env
+ExecStart=/usr/bin/env npx -y ${SLACK_MCP_PACKAGE} --transport http $SLACK_MCP_ARGS
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+MemoryHigh=512M
+MemoryMax=1G
+MemorySwapMax=256M
+
+CacheDirectory=slack-mcp-server
+CacheDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.cache/slack-mcp-server -%h/.npm
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target
