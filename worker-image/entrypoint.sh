@@ -28,7 +28,8 @@ as_user() {
 # contents) to the worker.
 if [ "$(id -u)" = 0 ]; then
 	for d in "$home" "$home/src" "$home/worktrees" "$home/.cache" "$home/.claude" \
-		"$home/.codex" "$home/.config" "$home/.config/herdr" "$home/.config/muse"; do
+		"$home/.codex" "$home/.config" "$home/.config/herdr" "$home/.config/muse" \
+		"$home/.gemini" "$home/.gemini/config"; do
 		mkdir -p "$d"
 		[ "$(stat -c %U "$d")" = "$user" ] || chown "$user:$user" "$d"
 	done
@@ -50,6 +51,8 @@ cp "$src/worker/codex-config.toml" "$home/.codex/config.toml"
 cp "$src/worker/codex-hooks.json" "$home/.codex/hooks.json"
 mkdir -p "$home/.config/herdr"
 cp "$src/worker/herdr-config.toml" "$home/.config/herdr/config.toml"
+mkdir -p "$home/.gemini/config"
+HOME="$home" herdr integration install antigravity-cli >/dev/null
 
 # Credentials: copied out of the read-only mount into a private directory
 # the worker owns. Nothing here is ever written back to the image.

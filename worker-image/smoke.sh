@@ -10,7 +10,11 @@ check() { # name, expected, actual
 }
 
 check herdr "${HERDR_VERSION:?}" "$(herdr --version | awk '{print $2}')"
+check agy "${AGY_VERSION:?}" "$(agy --version)"
 quartermaster --version >/dev/null && echo "ok   quartermaster $(quartermaster --version 2>&1 | head -1)"
+herdr integration status | awk '/^antigravity-cli:/ { if ($2 == "current") found=1 } END { exit !found }' \
+	&& echo "ok   herdr antigravity-cli hook current" \
+	|| { echo "FAIL herdr antigravity-cli hook not current"; fail=1; }
 
 # Every [tools] entry in the manifest resolves to exactly its pinned version.
 mise ls --current --json | jq -r 'to_entries[] | .key as $k | .value[] | "\($k) \(.requested_version) \(.version) \(.installed)"' |
@@ -20,7 +24,7 @@ while read -r tool want got installed; do
 done
 [ -e /tmp/smoke-fail ] && fail=1
 
-for c in claude codex gh go node gopls golangci-lint git ssh; do
+for c in claude codex agy gh go node gopls golangci-lint git ssh; do
 	command -v "$c" >/dev/null && echo "ok   $c on PATH" || { echo "FAIL $c not on PATH"; fail=1; }
 done
 
