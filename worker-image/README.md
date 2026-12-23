@@ -11,6 +11,7 @@ Docker and SSH. The design is in quartermaster's
 | | Pinned in |
 |---|---|
 | Herdr (headless server, `herdr server` is the default command) | `Dockerfile` (`HERDR_VERSION` + SHA-256 per arch) |
+| Antigravity CLI (`agy`) + Herdr session hook | `Dockerfile` (`AGY_VERSION` / `AGY_BUILD` + SHA-512 per arch), hook installed by `entrypoint.sh` |
 | quartermaster (built from a pinned commit) | `Dockerfile` (`QUARTERMASTER_REF`) |
 | mise | `Dockerfile` (`MISE_VERSION` + SHA-256 per arch) |
 | Go, Node, uv, gh, golangci-lint, gopls, goimports, Helm, Claude Code, Codex | `mise.toml` |
@@ -39,6 +40,7 @@ docker run -d --name qm-worker --restart unless-stopped \
   -v qm-cache:/home/tj/.cache \
   -v qm-claude:/home/tj/.claude \
   -v qm-codex:/home/tj/.codex \
+  -v qm-gemini:/home/tj/.gemini \
   -v qm-herdr:/home/tj/.config/herdr \
   -v "$HOME/.config/qm-worker/secrets:/run/qm-secrets:ro" \
   ghcr.io/travisjeffery/qm-worker:<version>
